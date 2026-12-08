@@ -591,11 +591,50 @@ def _notify(rec):
             pass
 
 
+# Streamlit Community Cloud's proxy hides the visitor's address (the server only
+# sees internal 10.x hops), so the public IP is read in the visitor's browser
+# (api.ipify.org) and sent back through a tiny CCv2 component.
+_IP_PROBE_JS = """
+export default function (component) {
+  const { data, setStateValue } = component
+  if (data && data.have) return
+  fetch("https://api.ipify.org?format=json", {cache: "no-store"})
+    .then(r => r.json())
+    .then(j => { if (j && j.ip) setStateValue("ip", j.ip) })
+    .catch(() => setStateValue("ip", "unavailable"))
+}
+"""
+try:
+    _IP_PROBE = st.components.v2.component("ttw_ip_probe", html="<span></span>", js=_IP_PROBE_JS)
+except Exception:
+    _IP_PROBE = None
+
+
+def ip_probe():
+    """Mount the browser IP probe (invisible). Safe if CCv2 is unavailable."""
+    if _IP_PROBE is None:
+        return
+    try:
+        have = bool((ss.get("ip_probe") or {}).get("ip"))
+        _IP_PROBE(key="ip_probe", data={"have": have}, on_ip_change=lambda: None)
+    except Exception:
+        pass
+
+
+def _browser_ip():
+    try:
+        v = (ss.get("ip_probe") or {}).get("ip")
+        return v if v and v != "unavailable" else None
+    except Exception:
+        return None
+
+
 def _client_network():
     """IP address and browser details of the person submitting (due-diligence
     record). Behind Streamlit Cloud's proxy the visitor's IP is the first entry
     of X-Forwarded-For; the full chain is kept too. Never raises."""
-    info = {"ip": None, "forwarded_for": None, "user_agent": None, "captured_at": None}
+    info = {"ip": None, "ip_source": None, "server_seen_ip": None, "forwarded_for": None,
+            "user_agent": None, "captured_at": None}
     try:
         h = st.context.headers
         xff = (h.get("X-Forwarded-For") or h.get("x-forwarded-for") or "").strip()
@@ -606,10 +645,15 @@ def _client_network():
                 ip = st.context.ip_address
             except Exception:
                 ip = None
-        info.update({"ip": ip or None, "forwarded_for": xff or None,
+        info.update({"server_seen_ip": ip or None, "forwarded_for": xff or None,
                      "user_agent": (h.get("User-Agent") or h.get("user-agent") or None)})
     except Exception:
         pass
+    bip = _browser_ip()
+    if bip:
+        info.update({"ip": bip, "ip_source": "browser (api.ipify.org)"})
+    else:
+        info.update({"ip": info["server_seen_ip"], "ip_source": "server headers"})
     info["captured_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return info
 
@@ -1050,6 +1094,7 @@ elif stage == 8:
         "securely by the firm, is not shared beyond what these services require, and that I can access, correct "
         "or erase it by writing to " + EMAIL + ".", value=ss["consent"])
 
+    ip_probe()
     rr = risk_result()
     plan = compute_goals()
     ready = ss["consent"] and ss["c"]["name"] and "@" in ss["c"]["email"]
