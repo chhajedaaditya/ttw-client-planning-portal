@@ -66,6 +66,10 @@ st.markdown(f"""
   .block-container {{padding-top: 4.6rem; max-width: 1150px;}}  /* clear Streamlit's 3.75rem top bar so the logo card isn't clipped */
   [data-testid="stImage"] img, [data-testid="stImageContainer"] img {{border-radius: 14px !important;}}
   div.stButton > button {{border-radius: 10px; font-weight: 600;}}
+  /* sidebar: centre the logo card; left-align the step buttons into a neat column */
+  [data-testid="stSidebar"] [data-testid="stFullScreenFrame"]:has([data-testid="stImage"]) {{display: flex; justify-content: center;}}
+  [data-testid="stSidebar"] .stButton:not([data-testid="stExpander"] .stButton) button {{justify-content: flex-start; padding-left: 16px;}}
+  [data-testid="stSidebar"] .stButton:not([data-testid="stExpander"] .stButton) button > div {{justify-content: flex-start;}}
   div.stButton > button[kind="primary"] {{background:{GREEN}; border-color:{GREEN};}}
   .big {{font-size: 1.7rem; font-weight: 700; color: var(--text-color); margin: 0;}}
   .tag {{color:{GREEN}; font-weight:600; margin:0; font-size:.95rem;}}
