@@ -24,7 +24,7 @@ import base64
 import io
 import json
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -232,6 +232,65 @@ def retirement_corpus(monthly_exp_today, years_to_ret, years_in_ret, infl, post_
     if abs(i - g) < 1e-9:
         return c1 * n, c1
     return c1 * (1 - ((1 + g) / (1 + i)) ** n) / (i - g), c1
+
+
+# ============================ PERIODIC REVIEWS ===============================
+REVIEW_EVERY_MONTHS = 3          # quarterly review with the Relationship Manager
+REVIEW_COUNT = 4                 # dates shown = the first year of the plan
+REVIEW_CHECKLIST = [
+    ("Family", "Marriage, birth or adoption, a death in the family, a change in dependants, "
+               "separation, or a change of nominee"),
+    ("Income & job", "New job, job loss, promotion or bonus, a business change, or retirement plans brought forward"),
+    ("Loans & big spends", "A new loan, a loan closed early, or a large purchase or expense coming up"),
+    ("Goals", "A new goal, a goal dropped, or a change in its amount or timing"),
+    ("Health & insurance", "A health event, or any change to life or health cover"),
+    ("Contact & KYC", "A new address, phone number, email or bank account"),
+]
+
+
+def add_months(d, months):
+    """Same day-of-month `months` later (clamped to month end)."""
+    import calendar
+    m = d.month - 1 + months
+    y, m = d.year + m // 12, m % 12 + 1
+    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def review_dates(start=None, count=REVIEW_COUNT, every=REVIEW_EVERY_MONTHS):
+    """Quarterly review dates from the plan date; weekend dates move to Monday."""
+    start = start or date.today()
+    out = []
+    for i in range(1, count + 1):
+        d = add_months(start, every * i)
+        if d.weekday() >= 5:
+            d = d + timedelta(days=7 - d.weekday())
+        out.append(d)
+    return out
+
+
+def review_ics(dates, client_name):
+    """An .ics calendar file with one all-day event per review and a reminder 7 days before."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    what = "; ".join(f"{k}: {v}" for k, v in REVIEW_CHECKLIST)
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Turtle Trail Wealth//Client Planning Portal//EN",
+             "CALSCALE:GREGORIAN", "METHOD:PUBLISH"]
+    for i, d in enumerate(dates, 1):
+        lines += ["BEGIN:VEVENT",
+                  f"UID:ttw-review-{re.sub(r'[^A-Za-z0-9]+', '', client_name or 'client')}-{d:%Y%m%d}@turtletrailwealth.com",
+                  f"DTSTAMP:{stamp}", f"DTSTART;VALUE=DATE:{d:%Y%m%d}",
+                  f"DTEND;VALUE=DATE:{(d + timedelta(days=1)):%Y%m%d}",
+                  f"SUMMARY:Quarterly plan review {i} with {FIRM}",
+                  "DESCRIPTION:" + (f"Connect with your Relationship Manager ({EMAIL}, {PHONE}) and share any "
+                                    f"changes. Tell us about - {what}").replace(",", "\\,").replace(";", "\\;"),
+                  "BEGIN:VALARM", "ACTION:DISPLAY", "TRIGGER:-P7D",
+                  "DESCRIPTION:Plan review with your Relationship Manager in 7 days", "END:VALARM",
+                  "END:VEVENT"]
+    lines.append("END:VCALENDAR")
+
+    def fold(s):  # RFC 5545: lines longer than 75 characters continue with a leading space
+        parts = [s[i:i + 70] for i in range(0, len(s), 70)] or [""]
+        return "\r\n ".join(parts)
+    return ("\r\n".join(fold(l) for l in lines) + "\r\n").encode("utf-8")
 
 
 # ============================ SESSION ========================================
@@ -548,7 +607,8 @@ def build_pdf(plan, rr):
                f"current surplus of {inr(surp)}. We can prioritise goals, start with a step-up SIP, or extend "
                "timelines — we will agree this with you.")
     S.append(Paragraph(tx(f"Recommended blended mix: {be:.0f}% Equity · {bh:.0f}% Hybrid · {bd:.0f}% Debt · "
-                          f"{bg:.0f}% Gold. ") + tx(fit_txt), B))
+                          f"{bg:.0f}% Gold. ") + tx(fit_txt) +
+                       tx(f" Your first quarterly review is on {review_dates()[0]:%a, %d %b %Y}."), B))
 
     # ---- 1. Personal details ------------------------------------------------
     pairs = [("Name", name), ("Email", c.get("email")), ("Mobile", c.get("phone")), ("City", c.get("city")),
@@ -684,8 +744,27 @@ def build_pdf(plan, rr):
              "Confirm the SIP amounts, schemes and start dates.",
              "Complete KYC and upload your documents in the portal (step 8).",
              "We register your SIPs on BSE StAR MF and set up auto-debit (NACH mandate).",
-             "Quarterly reviews to keep the plan on track; we rebalance as goals come closer."]
+             "Quarterly reviews with your Relationship Manager (dates below); we rebalance as goals come closer."]
     S.append(section(nxt, *[Paragraph(tx(f"{i}.  {s}"), B) for i, s in enumerate(steps, 1)]))
+
+    # ---- Review calendar -----------------------------------------------------
+    rd = review_dates()
+    rv = [["Review", "Date", "Connect with your Relationship Manager"]]
+    for i, d in enumerate(rd, 1):
+        rv.append([f"Review {i} (after {REVIEW_EVERY_MONTHS * i} months)", f"{d:%a, %d %b %Y}",
+                   f"Between {d - timedelta(days=3):%d %b} and {d + timedelta(days=3):%d %b %Y}"])
+    chk = [["Tell us about any change in…", "For example"]] + [[k, v] for k, v in REVIEW_CHECKLIST]
+    S.append(section("Your quarterly review calendar",
+                     Paragraph(tx(f"Plan date: {date.today():%d %B %Y}. We review your plan every "
+                                  f"{REVIEW_EVERY_MONTHS} months. Around each date below, please connect with your "
+                                  f"Relationship Manager ({EMAIL} · {PHONE}) and tell us about any changes since "
+                                  "the last review — and contact us sooner if something important happens."), B),
+                     grid(rv, [55 * mm, 45 * mm, 80 * mm])))
+    S.append(KeepTogether([Paragraph("What to tell us at each review", H3),
+                           grid(chk, [45 * mm, 135 * mm]),
+                           Paragraph(tx("After the first year we continue every 3 months; the next dates are shared "
+                                        "at each review. Tip: download the calendar file from the portal (step 7) "
+                                        "to get a reminder 7 days before each review."), NOTE)]))
 
     # ---- Assumptions & disclosures -------------------------------------------
     S.append(section("Assumptions & important information",
@@ -932,6 +1011,7 @@ def save_submission(plan, rr, files):
         }
         net = _client_network()
         record["client"]["_submitted_from"] = net          # always kept (jsonb)
+        record["client"]["_review_dates"] = [d.isoformat() for d in review_dates()]
         record["client_ip"] = net["ip"]
         record["user_agent"] = net["user_agent"]
         if sb is not None:
@@ -951,6 +1031,30 @@ def save_submission(plan, rr, files):
         return (True, ref, "local")
     except Exception as e:
         return (False, str(e), None)
+
+
+def _review_list(r):
+    """Saved review dates; for older records, work them out from the submission date."""
+    saved = ((r.get("client") or {}).get("_review_dates")) or []
+    try:
+        if saved:
+            return [date.fromisoformat(x) for x in saved]
+        start = date.fromisoformat((r.get("created_at") or "")[:10])
+        # keep rolling forward so there is always an upcoming date
+        return review_dates(start, count=40)
+    except Exception:
+        return []
+
+
+def _next_review(r):
+    up = [d for d in _review_list(r) if d >= date.today()]
+    if up:
+        return f"{up[0]:%d %b %Y}"
+    lst = _review_list(r)
+    if lst:  # past the saved first year: continue the quarterly cycle
+        nxt = [d for d in review_dates(lst[-1], count=40) if d >= date.today()]
+        return f"{nxt[0]:%d %b %Y}" if nxt else "—"
+    return "—"
 
 
 def _sub_ip(r):
@@ -980,7 +1084,8 @@ def admin_dashboard():
         "Name": r.get("full_name"), "Phone": r.get("phone"), "Email": r.get("email"),
         "City": r.get("city"), "Risk": r.get("risk_category"),
         "Monthly SIP": r.get("total_monthly_sip"), "Status": r.get("status"),
-        "Docs": len(r.get("documents") or []), "IP address": _sub_ip(r)} for r in rows])
+        "Docs": len(r.get("documents") or []), "Next review": _next_review(r),
+        "IP address": _sub_ip(r)} for r in rows])
     st.dataframe(df, width="stretch", hide_index=True)
     st.download_button("⬇️  Download all (CSV)", df.to_csv(index=False).encode(),
                        "portal_submissions.csv", "text/csv")
@@ -994,7 +1099,11 @@ def admin_dashboard():
     cR.markdown(f"**Segment:** {r.get('segment') or '—'}  \n**Risk:** {r.get('risk_category') or '—'}  \n"
                 f"**Monthly SIP:** ₹{(r.get('total_monthly_sip') or 0):,.0f}  \n"
                 f"**Received:** {(r.get('created_at') or '')[:19].replace('T', ' ')}  \n"
-                f"**Submitted from IP:** {_sub_ip(r) or '—'}")
+                f"**Submitted from IP:** {_sub_ip(r) or '—'}  \n"
+                f"**Next review:** {_next_review(r)}")
+    _rl = _review_list(r)[:4]
+    if _rl:
+        st.caption("Review dates (every 3 months): " + " · ".join(f"{d:%d %b %Y}" for d in _rl))
     _net = ((r.get("client") or {}).get("_submitted_from") or {})
     if _net.get("user_agent") or r.get("user_agent"):
         st.caption("Device / browser: " + (r.get("user_agent") or _net.get("user_agent")))
@@ -1281,7 +1390,23 @@ elif stage == 7:
                 "2. Confirm the SIP split and start dates.\n"
                 "3. Complete KYC & documents (next step) to open/convert your folios.\n"
                 "4. We register the SIPs on BSE StAR MF and set up auto-debit (NACH).\n"
-                "5. Quarterly reviews to keep the plan on track.")
+                "5. Quarterly reviews with your Relationship Manager to keep the plan on track (dates below).")
+
+    st.markdown("**Your quarterly review dates**")
+    st.caption(f"Plan date: {date.today():%d %b %Y}. Around each date, please connect with your Relationship "
+               f"Manager ({EMAIL} · {PHONE}) — and contact us any time sooner if something important changes.")
+    _rd = review_dates()
+    st.dataframe(pd.DataFrame([{"Review": f"Review {i} (after {REVIEW_EVERY_MONTHS * i} months)",
+                                "Date": f"{d:%a, %d %b %Y}",
+                                "Calendar reminder (if added)": f"{(d - timedelta(days=7)):%a, %d %b %Y}"}
+                               for i, d in enumerate(_rd, 1)]),
+                 width="stretch", hide_index=True)
+    with st.expander("What to tell your Relationship Manager at each review", expanded=True):
+        st.markdown("\n".join(f"- **{k}:** {v}" for k, v in REVIEW_CHECKLIST))
+        st.caption("After the first year we keep reviewing every 3 months; new dates are shared at each review.")
+    st.download_button("📅 Add review dates to my calendar (.ics)", data=review_ics(_rd, ss["c"]["name"]),
+                       file_name="TTW_Plan_Review_Dates.ics", mime="text/calendar", width="stretch")
+    st.write("")
     pdf = build_pdf(plan, rr)
     if pdf:
         st.download_button("⬇️ Download your plan (PDF)", data=pdf,
