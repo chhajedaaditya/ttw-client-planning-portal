@@ -63,7 +63,7 @@ st.set_page_config(page_title="Client Planning Portal | Turtle Trail Wealth",
 
 st.markdown(f"""
 <style>
-  .block-container {{padding-top: 1.9rem; max-width: 1150px;}}
+  .block-container {{padding-top: 4.6rem; max-width: 1150px;}}  /* clear Streamlit's 3.75rem top bar so the logo card isn't clipped */
   [data-testid="stImage"] img, [data-testid="stImageContainer"] img {{border-radius: 14px !important;}}
   div.stButton > button {{border-radius: 10px; font-weight: 600;}}
   div.stButton > button[kind="primary"] {{background:{GREEN}; border-color:{GREEN};}}
