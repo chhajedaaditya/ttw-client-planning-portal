@@ -24,7 +24,7 @@ import base64
 import io
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -591,6 +591,29 @@ def _notify(rec):
             pass
 
 
+def _client_network():
+    """IP address and browser details of the person submitting (due-diligence
+    record). Behind Streamlit Cloud's proxy the visitor's IP is the first entry
+    of X-Forwarded-For; the full chain is kept too. Never raises."""
+    info = {"ip": None, "forwarded_for": None, "user_agent": None, "captured_at": None}
+    try:
+        h = st.context.headers
+        xff = (h.get("X-Forwarded-For") or h.get("x-forwarded-for") or "").strip()
+        real = (h.get("X-Real-Ip") or h.get("x-real-ip") or "").strip()
+        ip = xff.split(",")[0].strip() if xff else (real or None)
+        if not ip:
+            try:
+                ip = st.context.ip_address
+            except Exception:
+                ip = None
+        info.update({"ip": ip or None, "forwarded_for": xff or None,
+                     "user_agent": (h.get("User-Agent") or h.get("user-agent") or None)})
+    except Exception:
+        pass
+    info["captured_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return info
+
+
 def save_submission(plan, rr, files):
     """Save to Supabase (locked table + private bucket). Falls back to local
     demo storage only when the backend is not configured."""
@@ -635,8 +658,20 @@ def save_submission(plan, rr, files):
                                        for row in goal_scheme_matrix(plan)],
             "documents": saved_docs, "consent_dpdp": True, "consent_at": now, "status": "New",
         }
+        net = _client_network()
+        record["client"]["_submitted_from"] = net          # always kept (jsonb)
+        record["client_ip"] = net["ip"]
+        record["user_agent"] = net["user_agent"]
         if sb is not None:
-            sb.table("portal_submissions").insert(record).execute()
+            try:
+                sb.table("portal_submissions").insert(record).execute()
+            except Exception as e:
+                # Table not yet migrated with client_ip / user_agent columns:
+                # save without them (the IP is still inside the client JSON).
+                if "client_ip" not in str(e) and "user_agent" not in str(e):
+                    raise
+                record.pop("client_ip", None); record.pop("user_agent", None)
+                sb.table("portal_submissions").insert(record).execute()
             _notify(record)
             return (True, ref, "cloud")
         (DATA_DIR / ref / "submission.json").write_text(
@@ -644,6 +679,10 @@ def save_submission(plan, rr, files):
         return (True, ref, "local")
     except Exception as e:
         return (False, str(e), None)
+
+
+def _sub_ip(r):
+    return r.get("client_ip") or (((r.get("client") or {}).get("_submitted_from") or {}).get("ip"))
 
 
 def admin_dashboard():
@@ -669,7 +708,7 @@ def admin_dashboard():
         "Name": r.get("full_name"), "Phone": r.get("phone"), "Email": r.get("email"),
         "City": r.get("city"), "Risk": r.get("risk_category"),
         "Monthly SIP": r.get("total_monthly_sip"), "Status": r.get("status"),
-        "Docs": len(r.get("documents") or [])} for r in rows])
+        "Docs": len(r.get("documents") or []), "IP address": _sub_ip(r)} for r in rows])
     st.dataframe(df, width="stretch", hide_index=True)
     st.download_button("⬇️  Download all (CSV)", df.to_csv(index=False).encode(),
                        "portal_submissions.csv", "text/csv")
@@ -682,7 +721,11 @@ def admin_dashboard():
                 f"**PAN:** {r.get('pan') or '—'}")
     cR.markdown(f"**Segment:** {r.get('segment') or '—'}  \n**Risk:** {r.get('risk_category') or '—'}  \n"
                 f"**Monthly SIP:** ₹{(r.get('total_monthly_sip') or 0):,.0f}  \n"
-                f"**Received:** {(r.get('created_at') or '')[:19].replace('T', ' ')}")
+                f"**Received:** {(r.get('created_at') or '')[:19].replace('T', ' ')}  \n"
+                f"**Submitted from IP:** {_sub_ip(r) or '—'}")
+    _net = ((r.get("client") or {}).get("_submitted_from") or {})
+    if _net.get("user_agent") or r.get("user_agent"):
+        st.caption("Device / browser: " + (r.get("user_agent") or _net.get("user_agent")))
     st.markdown("**Documents**")
     docs = r.get("documents") or []
     if not docs:
@@ -1002,7 +1045,8 @@ elif stage == 8:
     st.markdown("**Consent — DPDP Act, 2023**")
     ss["consent"] = st.checkbox(
         "I consent to " + FIRM + " collecting and storing these details and documents to complete my KYC, open/"
-        "convert my investment folios and provide ongoing advisory services. I understand the data is stored "
+        "convert my investment folios and provide ongoing advisory services. I understand that the IP address "
+        "and browser details of this submission are also recorded for due-diligence purposes, that the data is stored "
         "securely by the firm, is not shared beyond what these services require, and that I can access, correct "
         "or erase it by writing to " + EMAIL + ".", value=ss["consent"])
 
