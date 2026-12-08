@@ -243,6 +243,7 @@ ss.setdefault("ret_on", True)
 ss.setdefault("ret_exp", 60000)
 ss.setdefault("consent", False)
 ss.setdefault("saved_ref", None)
+ss.setdefault("is_admin", False)
 
 
 def default_liabilities():
@@ -498,38 +499,213 @@ def safe_id():
     return f"{base}_{datetime.now():%Y%m%d_%H%M%S}"
 
 
+# ============================ BACKEND (Supabase) =============================
+# Secrets are read from Streamlit Secrets (server-side only; never sent to the
+# client browser). With none set, the app falls back to local demo storage.
+def _secret(k, default=""):
+    try:
+        return st.secrets.get(k, default)
+    except Exception:
+        return default
+
+SUPABASE_URL = _secret("SUPABASE_URL")
+SUPABASE_SERVICE_KEY = _secret("SUPABASE_SERVICE_KEY")
+ADMIN_PASSWORD = _secret("ADMIN_PASSWORD")
+SMTP_USER = _secret("SMTP_USER")
+SMTP_APP_PASSWORD = _secret("SMTP_APP_PASSWORD")
+ALERT_TO = _secret("ALERT_TO", EMAIL)
+SHEET_WEBHOOK_URL = _secret("SHEET_WEBHOOK_URL")
+DOC_BUCKET = "kyc-documents"
+_STATUSES = ["New", "Contacted", "In progress", "Onboarded", "Dropped"]
+
+
+@st.cache_resource(show_spinner=False)
+def _sb():
+    """Service-role Supabase client (bypasses RLS; server-side only)."""
+    if not (SUPABASE_URL and SUPABASE_SERVICE_KEY):
+        return None
+    try:
+        from supabase import create_client
+        return create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
+    except Exception:
+        return None
+
+
+def _upload_docs(sb, ref, files):
+    saved = []
+    ctypes = {".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
+    for label, up in files.items():
+        if up is None:
+            continue
+        ext = (Path(up.name).suffix or ".bin").lower()
+        path = f"{ref}/{re.sub(r'[^A-Za-z0-9]+', '_', label)}{ext}"
+        data = up.getvalue()
+        sb.storage.from_(DOC_BUCKET).upload(
+            path, data, {"content-type": ctypes.get(ext, "application/octet-stream"), "upsert": "true"})
+        saved.append({"type": label, "path": path, "bytes": len(data)})
+    return saved
+
+
+def _email_alert(rec):
+    if not (SMTP_USER and SMTP_APP_PASSWORD and ALERT_TO):
+        return
+    import smtplib
+    from email.message import EmailMessage
+    m = EmailMessage()
+    m["Subject"] = f"New portal lead: {rec.get('full_name') or rec['ref']}"
+    m["From"] = SMTP_USER
+    m["To"] = ALERT_TO
+    m.set_content(
+        "New Client Planning Portal submission\n\n"
+        f"Name    : {rec.get('full_name')}\n"
+        f"Phone   : {rec.get('phone')}\n"
+        f"Email   : {rec.get('email')}\n"
+        f"City    : {rec.get('city')}\n"
+        f"Segment : {rec.get('segment')}\n"
+        f"Risk    : {rec.get('risk_category')}\n"
+        f"Monthly SIP : Rs {rec.get('total_monthly_sip')}\n"
+        f"Reference   : {rec['ref']}\n"
+        f"Received    : {rec.get('created_at')}\n\n"
+        "Open the Team view in the portal for full details and documents.")
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=25) as s:
+        s.starttls(); s.login(SMTP_USER, SMTP_APP_PASSWORD); s.send_message(m)
+
+
+def _sheet_mirror(rec):
+    if not SHEET_WEBHOOK_URL:
+        return
+    import urllib.request
+    payload = {k: rec.get(k) for k in ("ref", "created_at", "segment", "full_name", "email",
+                                       "phone", "city", "pan", "risk_category",
+                                       "total_monthly_sip", "status")}
+    req = urllib.request.Request(SHEET_WEBHOOK_URL, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=25)
+
+
+def _notify(rec):
+    for fn in (_email_alert, _sheet_mirror):
+        try:
+            fn(rec)
+        except Exception:
+            pass
+
+
 def save_submission(plan, rr, files):
-    """Save the record (JSON) and any KYC files to a local, per-client folder."""
+    """Save to Supabase (locked table + private bucket). Falls back to local
+    demo storage only when the backend is not configured."""
     try:
         ref = safe_id()
-        folder = DATA_DIR / ref
-        (folder / "documents").mkdir(parents=True, exist_ok=True)
+        c = ss["c"]
+        now = datetime.now().isoformat(timespec="seconds")
+        sb = _sb()
         saved_docs = []
-        for label, up in files.items():
-            if up is not None:
-                ext = Path(up.name).suffix or ".bin"
-                p = folder / "documents" / (re.sub(r"[^A-Za-z0-9]+", "_", label) + ext)
-                p.write_bytes(up.getbuffer())
-                saved_docs.append({"type": label, "file": p.name, "bytes": p.stat().st_size})
+        if sb is not None:
+            saved_docs = _upload_docs(sb, ref, files)
+        else:
+            folder = DATA_DIR / ref
+            (folder / "documents").mkdir(parents=True, exist_ok=True)
+            for label, up in files.items():
+                if up is not None:
+                    ext = Path(up.name).suffix or ".bin"
+                    p = folder / "documents" / (re.sub(r"[^A-Za-z0-9]+", "_", label) + ext)
+                    p.write_bytes(up.getbuffer())
+                    saved_docs.append({"type": label, "path": p.name, "bytes": p.stat().st_size})
         record = {
-            "ref": ref, "created_at": datetime.now().isoformat(timespec="seconds"),
-            "segment": ss["segment"], "client": {**ss["c"], "dob": str(ss["c"]["dob"])},
+            "ref": ref, "created_at": now,
+            "segment": _seg_clean() if ss.get("segment") else None,
+            "full_name": (c.get("name") or "").strip() or None,
+            "email": (c.get("email") or "").strip() or None,
+            "phone": (c.get("phone") or "").strip() or None,
+            "city": (c.get("city") or "").strip() or None,
+            "dob": str(c.get("dob")) if c.get("dob") else None,
+            "pan": (c.get("pan") or "").strip().upper() or None,
+            "risk_category": plan.get("category"),
+            "risk_score": int(rr.get("cap", 0)) + int(rr.get("tol", 0)),
+            "total_monthly_sip": round(plan["total"]),
+            "client": {**c, "dob": str(c.get("dob"))},
             "risk": rr, "answers": {**ss["answers"], "Q1": rr["q1"]},
             "income": ss["income"], "expenses": ss["expenses"],
             "liabilities": ss["liabilities"], "assets": ss["assets"],
             "goals": [{k: (v if not isinstance(v, tuple) else list(v)) for k, v in g.items()} for g in plan["goals"]],
             "blended_allocation": {"equity": plan["blend"][0], "hybrid": plan["blend"][1],
                                    "debt": plan["blend"][2], "gold": plan["blend"][3]},
-            "total_monthly_sip": round(plan["total"]),
             "scheme_split": [{"scheme": n, "sleeve": s, "monthly": round(a)} for n, s, a in scheme_split(plan)],
             "goal_wise_scheme_split": [{k: (v if k == "Goal" else round(v)) for k, v in row.items()}
                                        for row in goal_scheme_matrix(plan)],
-            "documents": saved_docs, "consent_dpdp": True,
+            "documents": saved_docs, "consent_dpdp": True, "consent_at": now, "status": "New",
         }
-        (folder / "submission.json").write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
-        return (True, ref, folder)
+        if sb is not None:
+            sb.table("portal_submissions").insert(record).execute()
+            _notify(record)
+            return (True, ref, "cloud")
+        (DATA_DIR / ref / "submission.json").write_text(
+            json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+        return (True, ref, "local")
     except Exception as e:
         return (False, str(e), None)
+
+
+def admin_dashboard():
+    """Password-gated team view of submissions (reads via service role)."""
+    import pandas as pd
+    top = st.columns([6, 1])
+    top[0].subheader("🗂️  Client submissions — Team view")
+    if top[1].button("Exit", key="exitadmin2"):
+        ss["is_admin"] = False; st.rerun()
+    sb = _sb()
+    if sb is None:
+        st.warning("Backend not configured. Add SUPABASE_URL and SUPABASE_SERVICE_KEY in Streamlit Secrets.")
+        return
+    try:
+        rows = sb.table("portal_submissions").select("*").order("created_at", desc=True).limit(1000).execute().data
+    except Exception as e:
+        st.error(f"Could not load submissions: {e}"); return
+    if not rows:
+        st.info("No submissions yet. They will appear here as clients complete the portal.")
+        return
+    df = pd.DataFrame([{
+        "Ref": r["ref"], "Received": (r.get("created_at") or "")[:19].replace("T", " "),
+        "Name": r.get("full_name"), "Phone": r.get("phone"), "Email": r.get("email"),
+        "City": r.get("city"), "Risk": r.get("risk_category"),
+        "Monthly SIP": r.get("total_monthly_sip"), "Status": r.get("status"),
+        "Docs": len(r.get("documents") or [])} for r in rows])
+    st.dataframe(df, width="stretch", hide_index=True)
+    st.download_button("⬇️  Download all (CSV)", df.to_csv(index=False).encode(),
+                       "portal_submissions.csv", "text/csv")
+    st.divider()
+    sel = st.selectbox("Open a submission", [r["ref"] for r in rows])
+    r = next(x for x in rows if x["ref"] == sel)
+    cL, cR = st.columns(2)
+    cL.markdown(f"**Name:** {r.get('full_name') or '—'}  \n**Phone:** {r.get('phone') or '—'}  \n"
+                f"**Email:** {r.get('email') or '—'}  \n**City:** {r.get('city') or '—'}  \n"
+                f"**PAN:** {r.get('pan') or '—'}")
+    cR.markdown(f"**Segment:** {r.get('segment') or '—'}  \n**Risk:** {r.get('risk_category') or '—'}  \n"
+                f"**Monthly SIP:** ₹{(r.get('total_monthly_sip') or 0):,.0f}  \n"
+                f"**Received:** {(r.get('created_at') or '')[:19].replace('T', ' ')}")
+    st.markdown("**Documents**")
+    docs = r.get("documents") or []
+    if not docs:
+        st.caption("No documents uploaded.")
+    for d in docs:
+        try:
+            signed = sb.storage.from_(DOC_BUCKET).create_signed_url(d["path"], 3600)
+            url = signed.get("signedURL") or signed.get("signedUrl") or signed.get("signed_url")
+            st.markdown(f"- [{d['type']}]({url}) · {round(d.get('bytes', 0) / 1024)} KB")
+        except Exception:
+            st.caption(f"- {d['type']}: link unavailable")
+    with st.form("upd_sub"):
+        idx = _STATUSES.index(r.get("status")) if r.get("status") in _STATUSES else 0
+        new_status = st.selectbox("Status", _STATUSES, index=idx)
+        assigned = st.text_input("Assigned to", value=r.get("assigned_to") or "")
+        notes = st.text_area("Team notes", value=r.get("team_notes") or "")
+        if st.form_submit_button("Save changes"):
+            sb.table("portal_submissions").update(
+                {"status": new_status, "assigned_to": assigned or None, "team_notes": notes or None}
+            ).eq("ref", sel).execute()
+            st.success("Updated."); st.rerun()
+    with st.expander("Full record (JSON)"):
+        st.json(r)
 
 
 # ============================ HEADER + NAV ===================================
@@ -552,6 +728,13 @@ with st.sidebar:
         if st.button(f"{mark} {i}. {name}", key=f"nav{i}", width="stretch"):
             ss["stage"] = i; st.rerun()
     st.caption("Educational / planning use · not investment advice · " + ARN)
+    with st.expander("🔒 Team access"):
+        _pw = st.text_input("Team password", type="password", key="adminpw")
+        if st.button("Open team view", key="adminbtn", width="stretch"):
+            if ADMIN_PASSWORD and _pw == ADMIN_PASSWORD:
+                ss["is_admin"] = True; st.rerun()
+            else:
+                st.error("Incorrect password (or not configured yet).")
 
 
 def nav(n_total, next_disabled=False, next_label="Next  →", back_to=None):
@@ -562,6 +745,10 @@ def nav(n_total, next_disabled=False, next_label="Next  →", back_to=None):
     if cur < n_total and c[1].button(next_label, key=f"n{cur}", type="primary", disabled=next_disabled):
         ss["stage"] = cur + 1; st.rerun()
 
+
+if ss.get("is_admin"):
+    admin_dashboard()
+    st.stop()
 
 st.progress(ss["stage"] / len(STAGES), text=f"Step {ss['stage']} of {len(STAGES)} — {STAGES[ss['stage']-1]}")
 st.write("")
@@ -790,7 +977,8 @@ elif stage == 7:
 # ---------------------------------------------------------------- STAGE 8 ----
 elif stage == 8:
     st.subheader("Documents (KYC)")
-    st.caption("To open or convert your folios we need these. Files are stored securely by the firm.")
+    st.caption("To open or convert your folios we need these. Documents are encrypted and stored "
+               "securely in a private vault (DPDP-compliant) — accessible only to the firm's team.")
     st.markdown("**Nominee & additional details**")
     a, b = st.columns(2)
     ss["c"].setdefault("nominee_name", ""); ss["c"].setdefault("nominee_rel", "")
@@ -802,8 +990,10 @@ elif stage == 8:
     ss["c"]["birthplace"] = a.text_input("Birthplace", value=ss["c"]["birthplace"])
 
     st.markdown("**Upload documents** (PDF / JPG / PNG)")
-    DOCS = ["PAN card", "Aadhaar card", "Bank proof (cheque/statement)", "Photograph",
-            "Signature", "Nominee PAN", "Nominee Aadhaar"]
+    st.caption("🔒 For Aadhaar, please upload a **masked** copy (first 8 digits hidden), as recommended "
+               "by UIDAI. Do not upload a document showing the full Aadhaar number.")
+    DOCS = ["PAN card", "Aadhaar card (masked)", "Bank proof (cheque/statement)", "Photograph",
+            "Signature", "Nominee PAN", "Nominee Aadhaar (masked)"]
     files = {}
     cols = st.columns(2)
     for i, d in enumerate(DOCS):
@@ -820,12 +1010,16 @@ elif stage == 8:
     plan = compute_goals()
     ready = ss["consent"] and ss["c"]["name"] and "@" in ss["c"]["email"]
     if st.button("✅ Submit & save securely", type="primary", disabled=not ready, width="stretch"):
-        ok, ref, folder = save_submission(plan, rr, files)
+        ok, ref, where = save_submission(plan, rr, files)
         if ok:
             ss["saved_ref"] = ref
             n_docs = sum(1 for v in files.values() if v is not None)
-            st.success(f"Saved. Reference **{ref}** — client record and {n_docs} document(s) stored.")
-            st.caption(f"Location on this machine: client_data/{ref}/")
+            if where == "cloud":
+                st.success(f"Submitted securely. Reference **{ref}** — your details and {n_docs} "
+                           "document(s) are saved. Our team will reach out shortly.")
+            else:
+                st.warning(f"Saved as **{ref}** ({n_docs} docs) in **temporary demo storage** — the "
+                           "secure cloud backend is not configured yet, so this record is not retained.")
         else:
             st.error("Could not save: " + str(ref))
     if not ready:
