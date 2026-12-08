@@ -184,8 +184,28 @@ def exp_return(alloc):
     return (e * RETURNS["Equity"] + h * RETURNS["Hybrid"] + d * RETURNS["Debt"] + g * RETURNS["Gold"]) / 100.0
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist():
+    """Current time in India (the server itself runs on UTC)."""
+    return datetime.now(IST)
+
+
+def today_ist():
+    return now_ist().date()
+
+
+def fmt_ist(ts):
+    """Database timestamp (any offset) -> 'YYYY-MM-DD HH:MM:SS' in IST."""
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).astimezone(IST).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return (str(ts) or "")[:19].replace("T", " ")
+
+
 def age_from_dob(dob):
-    t = date.today()
+    t = today_ist()
     return max(t.year - dob.year - ((t.month, t.day) < (dob.month, dob.day)), 0)
 
 
@@ -258,7 +278,7 @@ def add_months(d, months):
 
 def review_dates(start=None, count=REVIEW_COUNT, every=REVIEW_EVERY_MONTHS):
     """Quarterly review dates from the plan date; weekend dates move to Monday."""
-    start = start or date.today()
+    start = start or today_ist()
     out = []
     for i in range(1, count + 1):
         d = add_months(start, every * i)
@@ -580,7 +600,7 @@ def build_pdf(plan, rr):
         except Exception:
             logo = None
     title_blk = [Paragraph("Your Financial Plan", H1),
-                 Paragraph(tx(f"Prepared for {name}  ·  {date.today():%d %B %Y}"), SUB),
+                 Paragraph(tx(f"Prepared for {name}  ·  {today_ist():%d %B %Y}"), SUB),
                  Paragraph(tx(f"{FIRM}  ·  AMFI-registered Mutual Fund Distributor  ·  {ARN}"), SUB),
                  Paragraph(tx(f"{EMAIL}  ·  {PHONE}"), SUB)]
     if ss.get("saved_ref"):
@@ -755,7 +775,7 @@ def build_pdf(plan, rr):
                    f"Between {d - timedelta(days=3):%d %b} and {d + timedelta(days=3):%d %b %Y}"])
     chk = [["Tell us about any change in…", "For example"]] + [[k, v] for k, v in REVIEW_CHECKLIST]
     S.append(section("Your quarterly review calendar",
-                     Paragraph(tx(f"Plan date: {date.today():%d %B %Y}. We review your plan every "
+                     Paragraph(tx(f"Plan date: {today_ist():%d %B %Y}. We review your plan every "
                                   f"{REVIEW_EVERY_MONTHS} months. Around each date below, please connect with your "
                                   f"Relationship Manager ({EMAIL} · {PHONE}) and tell us about any changes since "
                                   "the last review — and contact us sooner if something important happens."), B),
@@ -803,7 +823,7 @@ def build_pdf(plan, rr):
 def safe_id():
     c = ss["c"]
     base = (c["pan"].strip().upper() or re.sub(r"[^A-Za-z0-9]+", "_", c["name"]) or "client")
-    return f"{base}_{datetime.now():%Y%m%d_%H%M%S}"
+    return f"{base}_{now_ist():%Y%m%d_%H%M%S}"
 
 
 # ============================ BACKEND (Supabase) =============================
@@ -971,7 +991,7 @@ def save_submission(plan, rr, files):
     try:
         ref = safe_id()
         c = ss["c"]
-        now = datetime.now().isoformat(timespec="seconds")
+        now = now_ist().isoformat(timespec="seconds")
         sb = _sb()
         saved_docs = []
         if sb is not None:
@@ -1039,7 +1059,7 @@ def _review_list(r):
     try:
         if saved:
             return [date.fromisoformat(x) for x in saved]
-        start = date.fromisoformat((r.get("created_at") or "")[:10])
+        start = date.fromisoformat(fmt_ist(r.get("created_at"))[:10])
         # keep rolling forward so there is always an upcoming date
         return review_dates(start, count=40)
     except Exception:
@@ -1047,12 +1067,12 @@ def _review_list(r):
 
 
 def _next_review(r):
-    up = [d for d in _review_list(r) if d >= date.today()]
+    up = [d for d in _review_list(r) if d >= today_ist()]
     if up:
         return f"{up[0]:%d %b %Y}"
     lst = _review_list(r)
     if lst:  # past the saved first year: continue the quarterly cycle
-        nxt = [d for d in review_dates(lst[-1], count=40) if d >= date.today()]
+        nxt = [d for d in review_dates(lst[-1], count=40) if d >= today_ist()]
         return f"{nxt[0]:%d %b %Y}" if nxt else "—"
     return "—"
 
@@ -1080,7 +1100,7 @@ def admin_dashboard():
         st.info("No submissions yet. They will appear here as clients complete the portal.")
         return
     df = pd.DataFrame([{
-        "Ref": r["ref"], "Received": (r.get("created_at") or "")[:19].replace("T", " "),
+        "Ref": r["ref"], "Received (IST)": fmt_ist(r.get("created_at")),
         "Name": r.get("full_name"), "Phone": r.get("phone"), "Email": r.get("email"),
         "City": r.get("city"), "Risk": r.get("risk_category"),
         "Monthly SIP": r.get("total_monthly_sip"), "Status": r.get("status"),
@@ -1098,7 +1118,7 @@ def admin_dashboard():
                 f"**PAN:** {r.get('pan') or '—'}")
     cR.markdown(f"**Segment:** {r.get('segment') or '—'}  \n**Risk:** {r.get('risk_category') or '—'}  \n"
                 f"**Monthly SIP:** ₹{(r.get('total_monthly_sip') or 0):,.0f}  \n"
-                f"**Received:** {(r.get('created_at') or '')[:19].replace('T', ' ')}  \n"
+                f"**Received (IST):** {fmt_ist(r.get('created_at'))}  \n"
                 f"**Submitted from IP:** {_sub_ip(r) or '—'}  \n"
                 f"**Next review:** {_next_review(r)}")
     _rl = _review_list(r)[:4]
@@ -1225,7 +1245,7 @@ elif stage == 2:
         c["phone"] = d.text_input("Mobile", value=c["phone"], placeholder="+91…")
         c["city"] = e.text_input("City", value=c["city"])
         c["dob"] = f.date_input("Date of birth", value=c["dob"], min_value=date(1935, 1, 1),
-                                max_value=date.today(), format="DD-MM-YYYY")
+                                max_value=today_ist(), format="DD-MM-YYYY")
         c["pan"] = st.text_input("PAN (of decision maker)", value=c["pan"], max_chars=10,
                                  placeholder="ABCPE1234F").upper()
         ok, msg = pan_check(c["pan"])
@@ -1393,7 +1413,7 @@ elif stage == 7:
                 "5. Quarterly reviews with your Relationship Manager to keep the plan on track (dates below).")
 
     st.markdown("**Your quarterly review dates**")
-    st.caption(f"Plan date: {date.today():%d %b %Y}. Around each date, please connect with your Relationship "
+    st.caption(f"Plan date: {today_ist():%d %b %Y}. Around each date, please connect with your Relationship "
                f"Manager ({EMAIL} · {PHONE}) — and contact us any time sooner if something important changes.")
     _rd = review_dates()
     st.dataframe(pd.DataFrame([{"Review": f"Review {i} (after {REVIEW_EVERY_MONTHS * i} months)",
