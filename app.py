@@ -71,8 +71,13 @@ st.markdown(f"""
   [data-testid="stSidebar"] .stButton:not([data-testid="stExpander"] .stButton) button {{justify-content: flex-start; padding-left: 16px;}}
   [data-testid="stSidebar"] .stButton:not([data-testid="stExpander"] .stButton) button > div {{justify-content: flex-start;}}
   div.stButton > button[kind="primary"] {{background:{GREEN}; border-color:{GREEN};}}
-  .big {{font-size: 1.7rem; font-weight: 700; color: var(--text-color); margin: 0;}}
-  .tag {{color:{GREEN}; font-weight:600; margin:0; font-size:.95rem;}}
+  [data-testid="stMarkdownContainer"] p.big {{font-size: 1.75rem; font-weight: 700; line-height: 1.2; color: var(--text-color); margin: 0 0 .2rem 0;}}
+  [data-testid="stMarkdownContainer"] p.tag {{color:{GREEN}; font-weight:600; margin:0; font-size:.95rem;}}
+  /* main page: option buttons read left-to-right like their captions */
+  [class*="st-key-seg"] button {{justify-content: flex-start; padding-left: 16px;}}
+  [class*="st-key-seg"] button > div {{justify-content: flex-start;}}
+  /* risk questions: question text bold so it stands apart from the options */
+  [class*="st-key-rqQ"] [data-testid="stWidgetLabel"] p {{font-weight: 600;}}
   .card {{background: var(--secondary-background-color); border-left: 4px solid {GREEN};
           border-radius: 8px; padding: 12px 16px; margin: 6px 0;}}
   .muted {{opacity:.7; font-size:.85rem;}}
@@ -388,13 +393,23 @@ def _seg_clean():
     return "".join(ch for ch in seg if ord(ch) < 128).strip() or "—"
 
 
+def _mask_pan(p):
+    p = (p or "").strip().upper()
+    return (p[:5] + "****" + p[-1:]) if len(p) == 10 else (p or "—")
+
+
 def build_pdf(plan, rr):
+    """Client-facing financial plan: everything the client entered plus the full
+    plan, laid out as a report (cover, details, risk, net worth, cash flow,
+    goals, SIP plan, next steps, assumptions)."""
     try:
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.units import mm
         from reportlab.lib import colors
         from reportlab.lib.styles import ParagraphStyle
-        from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage)
+        from reportlab.lib.enums import TA_RIGHT, TA_CENTER
+        from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+                                        Image as RLImage, KeepTogether)
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont
     except Exception:
@@ -407,92 +422,301 @@ def build_pdf(plan, rr):
             base, bold = "DV", "DVB"; break
         except Exception:
             continue
-    GR = colors.HexColor(GREEN); DK = colors.HexColor("#0A1A12"); GRID = colors.HexColor("#BFBFBF"); LT = colors.HexColor("#EAF4E6")
-    H1 = ParagraphStyle("H1", fontName=bold, fontSize=16, textColor=DK, leading=20)
-    SUB = ParagraphStyle("SUB", fontName=base, fontSize=8.5, textColor=GR, spaceAfter=8)
-    H2 = ParagraphStyle("H2", fontName=bold, fontSize=11.5, textColor=DK, spaceBefore=8, spaceAfter=3)
-    B = ParagraphStyle("B", fontName=base, fontSize=9.5, leading=13, spaceAfter=4)
-    TC = ParagraphStyle("TC", fontName=base, fontSize=8, leading=10.5, textColor=colors.HexColor("#444"))
-    cell = ParagraphStyle("c", fontName=base, fontSize=9, leading=11)
-    cb = ParagraphStyle("cb", fontName=bold, fontSize=9, leading=11)
+    rupee_ok = base == "DV"
+
+    def tx(s):
+        """Escape for Paragraph markup; fall back to 'Rs' when the font lacks ₹."""
+        s = "" if s is None else str(s)
+        s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return s if rupee_ok else s.replace("₹", "Rs ")
+
+    def money(x):
+        return tx(inr(x))
+
+    W = 180 * mm
+    GR = colors.HexColor(GREEN); DK = colors.HexColor("#123524"); GRID = colors.HexColor("#C9D3CB")
+    LT = colors.HexColor("#EAF4E6"); ZB = colors.HexColor("#F6F9F4"); MUT = colors.HexColor("#5B6660")
+    H1 = ParagraphStyle("H1", fontName=bold, fontSize=20, leading=24, textColor=DK)
+    SUB = ParagraphStyle("SUB", fontName=base, fontSize=9, leading=12, textColor=MUT)
+    H2 = ParagraphStyle("H2", fontName=bold, fontSize=12.5, leading=16, textColor=DK, spaceBefore=10, spaceAfter=5)
+    H3 = ParagraphStyle("H3", fontName=bold, fontSize=10, leading=13, textColor=DK, spaceBefore=6, spaceAfter=3)
+    B = ParagraphStyle("B", fontName=base, fontSize=9.5, leading=13.5, spaceAfter=4)
+    NOTE = ParagraphStyle("N", fontName=base, fontSize=8, leading=10.5, textColor=MUT, spaceBefore=3)
+    C = ParagraphStyle("C", fontName=base, fontSize=8.6, leading=11)
+    CB = ParagraphStyle("CB", fontName=bold, fontSize=8.6, leading=11)
+    CR = ParagraphStyle("CR", parent=C, alignment=TA_RIGHT)
+    CBR = ParagraphStyle("CBR", parent=CB, alignment=TA_RIGHT)
+    HD = ParagraphStyle("HD", fontName=bold, fontSize=8.6, leading=11, textColor=colors.white)
+    HDR = ParagraphStyle("HDR", parent=HD, alignment=TA_RIGHT)
+    KPI_V = ParagraphStyle("KV", fontName=bold, fontSize=13, leading=16, textColor=DK, alignment=TA_CENTER)
+    KPI_L = ParagraphStyle("KL", fontName=base, fontSize=7.8, leading=10, textColor=MUT, alignment=TA_CENTER)
+
+    def grid(data, widths, num_cols=(), total=False, head=True):
+        """data: list of rows of plain strings. num_cols right-aligned. Last row bold if total."""
+        rows = []
+        for ri, r in enumerate(data):
+            is_head = head and ri == 0
+            is_tot = total and ri == len(data) - 1
+            line = []
+            for ci, v in enumerate(r):
+                right = ci in num_cols
+                stl = (HDR if right else HD) if is_head else (CBR if right else CB) if is_tot else (CR if right else C)
+                line.append(Paragraph(tx(v) if not is_head else tx(v), stl))
+            rows.append(line)
+        t = Table(rows, colWidths=widths, repeatRows=1 if head else 0)
+        sty = [("GRID", (0, 0), (-1, -1), 0.4, GRID), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+               ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+               ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5)]
+        if head:
+            sty.append(("BACKGROUND", (0, 0), (-1, 0), DK))
+        start = 1 if head else 0
+        for i in range(start, len(rows)):
+            if (i - start) % 2 == 1:
+                sty.append(("BACKGROUND", (0, i), (-1, i), ZB))
+        if total:
+            sty.append(("BACKGROUND", (0, -1), (-1, -1), LT))
+        t.setStyle(TableStyle(sty))
+        return t
+
+    def kv(pairs, cols=2):
+        """Label/value pairs in a clean 2-up grid."""
+        lab = ParagraphStyle("lab", fontName=base, fontSize=8, leading=10.5, textColor=MUT)
+        val = ParagraphStyle("val", fontName=bold, fontSize=9.2, leading=12)
+        cells = [[Paragraph(tx(k), lab), Paragraph(tx(v if v not in (None, "") else "—"), val)] for k, v in pairs]
+        rows = []
+        for i in range(0, len(cells), cols):
+            chunk = cells[i:i + cols]
+            while len(chunk) < cols:
+                chunk.append([Paragraph("", lab), Paragraph("", val)])
+            rows.append([x for pair in chunk for x in pair])
+        cw = W / cols
+        t = Table(rows, colWidths=[cw * 0.38, cw * 0.62] * cols)
+        t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
+                               ("LINEBELOW", (0, 0), (-1, -1), 0.3, GRID),
+                               ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                               ("LEFTPADDING", (0, 0), (-1, -1), 3)]))
+        return t
+
+    def section(title, *flow):
+        return KeepTogether([Paragraph(tx(title), H2), *flow])
+
+    c = ss["c"]
+    name = (c.get("name") or "").strip() or "Client"
+    age = age_from_dob(c["dob"]) if c.get("dob") else None
+    inc, exp, surp = surplus()
+    emi = sum(_num(r.get("Monthly EMI (₹)", 0)) for r in (ss["liabilities"] or []))
+    assets = [r for r in (ss["assets"] or []) if _num(r.get("Value (₹)", 0)) > 0]
+    liabs = [r for r in (ss["liabilities"] or []) if _num(r.get("Outstanding (₹)", 0)) > 0 or _num(r.get("Monthly EMI (₹)", 0)) > 0]
+    ta = sum(_num(r.get("Value (₹)", 0)) for r in assets)
+    tl = sum(_num(r.get("Outstanding (₹)", 0)) for r in liabs)
+    be, bh, bd, bg = plan["blend"]
     S = []
+
+    # ---- Cover block --------------------------------------------------------
     lb = logo_bytes()
+    logo = None
     if lb:
         try:
-            im = RLImage(io.BytesIO(lb)); im._restrictSize(40 * mm, 20 * mm); S.append(im)
+            logo = RLImage(io.BytesIO(lb)); logo._restrictSize(42 * mm, 30 * mm)
         except Exception:
-            pass
-    S.append(Paragraph("Your Financial Plan", H1))
-    c = ss["c"]
-    S.append(Paragraph(f"{FIRM} · AMFI {ARN}　|　{c['name'] or 'Client'}　|　{date.today():%d-%m-%Y}", SUB))
-    S.append(Paragraph(f"<b>Risk profile:</b> {rr['category']} "
-                       f"(capacity {rr['cap_cat']}, tolerance {rr['tol_cat']})　•　"
-                       f"<b>Segment:</b> {_seg_clean()}", B))
-    be, bh, bd, bg = plan["blend"]
-    S.append(Paragraph(f"<b>Recommended mix:</b> {be:.0f}% Equity · {bh:.0f}% Hybrid · {bd:.0f}% Debt · {bg:.0f}% Gold", B))
+            logo = None
+    title_blk = [Paragraph("Your Financial Plan", H1),
+                 Paragraph(tx(f"Prepared for {name}  ·  {date.today():%d %B %Y}"), SUB),
+                 Paragraph(tx(f"{FIRM}  ·  AMFI-registered Mutual Fund Distributor  ·  {ARN}"), SUB),
+                 Paragraph(tx(f"{EMAIL}  ·  {PHONE}"), SUB)]
+    if ss.get("saved_ref"):
+        title_blk.append(Paragraph(tx(f"Reference: {ss['saved_ref']}"), SUB))
+    head = Table([[logo or "", title_blk]], colWidths=[48 * mm, W - 48 * mm])
+    head.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0)]))
+    S += [head, Spacer(1, 4)]
+    bar = Table([[""]], colWidths=[W], rowHeights=[2.2])
+    bar.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), GR)]))
+    S += [bar, Spacer(1, 8)]
 
+    # ---- Plan at a glance ---------------------------------------------------
+    kpis = [("Risk profile", rr["category"]), ("Total monthly SIP", inr(plan["total"])),
+            ("Monthly investable surplus", inr(surp)), ("Net worth", inr(ta - tl))]
+    kt = Table([[Paragraph(tx(v), KPI_V) for _, v in kpis], [Paragraph(tx(k), KPI_L) for k, _ in kpis]],
+               colWidths=[W / 4] * 4)
+    kt.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), LT), ("BOX", (0, 0), (-1, -1), 0.6, GR),
+                            ("LINEAFTER", (0, 0), (-2, -1), 0.4, colors.white),
+                            ("TOPPADDING", (0, 0), (-1, 0), 9), ("BOTTOMPADDING", (0, -1), (-1, -1), 8)]))
+    S.append(section("Your plan at a glance", kt))
+    fit_txt = ("Your SIP plan fits within your monthly surplus."
+               if plan["total"] <= surp else
+               f"The plan needs {inr(plan['total'])} a month, which is {inr(plan['total'] - surp)} more than your "
+               f"current surplus of {inr(surp)}. We can prioritise goals, start with a step-up SIP, or extend "
+               "timelines — we will agree this with you.")
+    S.append(Paragraph(tx(f"Recommended blended mix: {be:.0f}% Equity · {bh:.0f}% Hybrid · {bd:.0f}% Debt · "
+                          f"{bg:.0f}% Gold. ") + tx(fit_txt), B))
+
+    # ---- 1. Personal details ------------------------------------------------
+    pairs = [("Name", name), ("Email", c.get("email")), ("Mobile", c.get("phone")), ("City", c.get("city")),
+             ("Date of birth", f"{c['dob']:%d-%m-%Y}" if c.get("dob") else ""),
+             ("Age", f"{age} years" if age is not None else ""),
+             ("PAN", _mask_pan(c.get("pan"))), ("Life stage", _seg_clean()),
+             ("Family status", c.get("family")), ("Dependants", str(c.get("dependents", ""))),
+             ("Loans in use", c.get("loans_used")), ("Worked with an advisor before", c.get("advisor_before"))]
+    flow = [kv(pairs)]
+    extra = [("Existing investments", c.get("existing_inv")), ("Insurance held", c.get("insurances")),
+             ("Why you are seeking advice", c.get("why_external"))]
+    extra = [(k, v) for k, v in extra if (v or "").strip()]
+    if extra:
+        flow += [Spacer(1, 4), kv(extra, cols=1)]
+    S.append(section("1. Your details", *flow))
+
+    # ---- 2. Risk profile ----------------------------------------------------
+    rp = [["", "Score", "Band"],
+          ["Capacity to take risk (Q1–Q5)", f"{rr['cap']} / 50", rr["cap_cat"]],
+          ["Willingness to take risk (Q6–Q10)", f"{rr['tol']} / 50", rr["tol_cat"]],
+          ["Your risk profile (the lower of the two)", "", rr["category"]]]
+    qa = [["#", "Question", "Your answer", "Points"]]
+    ans = {**ss["answers"], "Q1": rr["q1"]}
+    for code, sec, q, opts in RISK_Q:
+        a = ans.get(code, opts[0][0] if code != "Q1" else rr["q1"])
+        pts = next((s for l, s in opts if l == a), 0)
+        qa.append([code[1:], q, a, str(pts)])
+    S.append(section("2. Your risk profile",
+                     grid(rp, [95 * mm, 35 * mm, 50 * mm], num_cols=(1,), total=True),
+                     Paragraph(tx("We score your capacity and your willingness separately and use the lower "
+                                  "of the two — the prudent choice."), NOTE)))
+    S.append(Paragraph("Your answers", H3))
+    S.append(grid(qa, [8 * mm, 78 * mm, 79 * mm, 15 * mm], num_cols=(3,)))
+
+    # ---- 3. Net worth -------------------------------------------------------
+    at = [["Asset type", "Description", "Value"]]
+    at += [[r.get("Asset type") or "", r.get("Description") or "", inr(r.get("Value (₹)", 0))] for r in assets]
+    at.append(["Total assets", "", inr(ta)])
+    lt = [["Loan", "Outstanding", "Monthly EMI"]]
+    lt += [[r.get("Loan type") or "", inr(r.get("Outstanding (₹)", 0)), inr(r.get("Monthly EMI (₹)", 0))] for r in liabs]
+    lt.append(["Total liabilities", inr(tl), inr(emi)])
+    nw = [S_ for S_ in [
+        Paragraph("What you own", H3),
+        grid(at, [50 * mm, 90 * mm, 40 * mm], num_cols=(2,), total=True) if assets else Paragraph("No assets entered.", B),
+        Paragraph("What you owe", H3),
+        grid(lt, [80 * mm, 50 * mm, 50 * mm], num_cols=(1, 2), total=True) if liabs else Paragraph("No loans entered.", B),
+        Spacer(1, 4),
+        grid([["Net worth (assets − liabilities)", inr(ta - tl)]], [140 * mm, 40 * mm], num_cols=(1,), total=True, head=False)]]
+    S.append(section("3. Your net worth", nw[0], nw[1]))
+    S += nw[2:]
+
+    # ---- 4. Cash flow -------------------------------------------------------
+    I, E = ss["income"], ss["expenses"]
+    cf = [["Monthly income", "Amount", "Monthly outgo", "Amount"]]
+    inc_rows = [("Salary — earner 1", I.get("salary1")), ("Salary — earner 2", I.get("salary2")),
+                ("Rental income", I.get("rent")), ("Other income", I.get("other"))]
+    out_rows = [("Household expenses", E.get("household")), ("Rent paid", E.get("rent")),
+                ("Other expenses", E.get("other")), ("Loan EMIs", emi)]
+    for (a, x), (b, y) in zip(inc_rows, out_rows):
+        cf.append([a, inr(x), b, inr(y)])
+    cf.append(["Total income", inr(inc), "Total outgo", inr(exp)])
+    rate = (surp / inc * 100) if inc > 0 else 0
+    S.append(section("4. Your monthly cash flow",
+                     grid(cf, [55 * mm, 35 * mm, 55 * mm, 35 * mm], num_cols=(1, 3), total=True),
+                     Spacer(1, 4),
+                     grid([[f"Investable surplus (income − outgo) · {rate:.0f}% of income", inr(surp) + " / month"]],
+                          [140 * mm, 40 * mm], num_cols=(1,), total=True, head=False)))
+
+    # ---- 5. Goals -----------------------------------------------------------
     if plan["goals"]:
-        S.append(Paragraph("Goals & monthly SIP", H2))
-        head = ["Goal", "In (yrs)", "Future cost", "Monthly SIP"]
-        rows = [[Paragraph(h, cb) for h in head]]
+        gt = [["Goal", "Cost today", "Yrs", "Infl.", "Future cost", "Already saved", "Mix E/H/D/G",
+               "Ret.", "Monthly SIP"]]
         for g in plan["goals"]:
-            rows.append([Paragraph(g["name"], cell), Paragraph(f"{g['years']:.0f}", cell),
-                         Paragraph(inr(g["future"]), cell), Paragraph(inr(g["sip"]), cell)])
-        rows.append([Paragraph("Total", cb), Paragraph("", cell), Paragraph("", cell), Paragraph(inr(plan["total"]), cb)])
-        t = Table(rows, colWidths=[70 * mm, 20 * mm, 40 * mm, 40 * mm])
-        tstyle = [("BACKGROUND", (0, 0), (-1, 0), DK), ("GRID", (0, 0), (-1, -1), 0.4, GRID),
-                  ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                  ("BACKGROUND", (0, -1), (-1, -1), LT)]
-        for i in range(1, len(rows) - 1):
-            if i % 2 == 0:
-                tstyle.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor("#F3F8F0")))
-        t.setStyle(TableStyle(tstyle)); S.append(t)
+            infl = INFLATION.get(g["type"], 0.06)
+            gt.append([g["name"], inr(g["amount"]) + (" /mo" if g["type"] == "Retirement" else ""), f"{g['years']:.0f}",
+                       f"{infl * 100:.0f}%", inr(g["future"]), inr(g["saved"]),
+                       "/".join(str(x) for x in g["alloc"]), f"{g['ret'] * 100:.1f}%", inr(g["sip"])])
+        gt.append(["Total", "", "", "", "", "", "", "", inr(plan["total"])])
+        notes = []
+        rg = next((g for g in plan["goals"] if g["type"] == "Retirement"), None)
+        if rg:
+            notes.append(Paragraph(tx(
+                f"Retirement: today's household expense of {inr(rg['amount'])} a month, retiring at {RET_AGE} "
+                f"(in {rg['years']:.0f} years) and planned to age {LIFE_EXP}. Corpus needed at retirement: "
+                f"{inr(rg['future'])}, assuming {POST_RET_RETURN * 100:.0f}% returns after retirement."), NOTE))
+        notes.append(Paragraph(tx("Yrs = years to the goal; Infl. = yearly inflation; Ret. = expected yearly return. "
+                                  "Future cost = today's cost grown at the inflation shown. Already-saved amounts "
+                                  "are assumed to grow at the goal's expected return. Mix = Equity / Hybrid / Debt "
+                                  "/ Gold %, chosen from your risk profile and how far away the goal is."), NOTE))
+        S.append(section("5. Your goals",
+                         grid(gt, [33 * mm, 22 * mm, 11 * mm, 14 * mm, 23 * mm, 21 * mm, 20 * mm, 13 * mm, 23 * mm],
+                              num_cols=(1, 2, 3, 4, 5, 7, 8), total=True), *notes))
 
-    mat = goal_scheme_matrix(plan)
-    if mat:
-        S.append(Paragraph("Goal-wise SIP allocation — monthly amount per scheme (₹)", H2))
-        short = {"Nifty 50 (India)": "Nifty 50", "S&P 500 (US)": "S&amp;P 500", "Emerging Mkts": "Emerg.",
-                 "Multi-Asset": "Multi-Ast", "Arbitrage": "Arbitrage", "Gold": "Gold"}
-        tiny = ParagraphStyle("tiny", fontName=base, fontSize=7.3, leading=8.8)
-        tinyb = ParagraphStyle("tinyb", fontName=bold, fontSize=7.3, leading=8.8)
-        head = ["Goal"] + [short[c] for c in SCHEME_COLS] + ["Total"]
-        rows = [[Paragraph(h, tinyb) for h in head]]
+        # ---- 6. SIP plan ----------------------------------------------------
+        ss_rows = [["Scheme category", "Asset class", "Monthly SIP", "Share"]]
+        for n, sl, amt in scheme_split(plan):
+            ss_rows.append([n, sl, inr(amt), f"{amt / plan['total'] * 100:.0f}%" if plan["total"] else "–"])
+        ss_rows.append(["Total", "", inr(plan["total"]), "100%"])
+        S.append(section("6. Your SIP plan",
+                         Paragraph(tx(f"Blended asset mix across all goals: {be:.0f}% Equity · {bh:.0f}% Hybrid · "
+                                      f"{bd:.0f}% Debt · {bg:.0f}% Gold."), B),
+                         Paragraph("Where your monthly SIP goes", H3),
+                         grid(ss_rows, [80 * mm, 35 * mm, 40 * mm, 25 * mm], num_cols=(2, 3), total=True)))
+        mat = goal_scheme_matrix(plan)
+        short = {"Nifty 50 (India)": "Nifty 50", "S&P 500 (US)": "S&P 500", "Emerging Mkts": "Emerging Mkts",
+                 "Multi-Asset": "Multi-Asset", "Arbitrage": "Arbitrage", "Gold": "Gold"}
+        mt = [["Goal"] + [short[x] for x in SCHEME_COLS] + ["Total"]]
         for row in mat:
-            is_tot = row["Goal"] == "TOTAL"
-            st_ = tinyb if is_tot else tiny
-            line = [Paragraph(str(row["Goal"])[:18], st_)]
-            line += [Paragraph(inr(row[c]).replace("₹", "") if row[c] >= 1 else "–", st_) for c in SCHEME_COLS]
-            line.append(Paragraph(inr(row["Total SIP"]).replace("₹", ""), tinyb if is_tot else tiny))
-            rows.append(line)
-        cw = [30 * mm] + [16 * mm] * 6 + [18 * mm]
-        t = Table(rows, colWidths=cw)
-        tstyle = [("BACKGROUND", (0, 0), (-1, 0), DK), ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                  ("GRID", (0, 0), (-1, -1), 0.4, GRID), ("TOPPADDING", (0, 0), (-1, -1), 3),
-                  ("BOTTOMPADDING", (0, 0), (-1, -1), 3), ("ALIGN", (1, 0), (-1, -1), "RIGHT"),
-                  ("BACKGROUND", (0, -1), (-1, -1), LT)]
-        t.setStyle(TableStyle(tstyle))
-        S.append(t)
-        S.append(Paragraph("Equity per goal: 50% Nifty 50 · 40% S&amp;P 500 · 10% Emerging Markets. Amounts in ₹/month.", TC))
+            mt.append([row["Goal"].title() if row["Goal"] == "TOTAL" else row["Goal"]]
+                      + [inr(row[x]) if row[x] >= 1 else "–" for x in SCHEME_COLS] + [inr(row["Total SIP"])])
+        S.append(KeepTogether([Paragraph("Goal-wise split (₹ per month)" if rupee_ok else "Goal-wise split (Rs per month)", H3),
+                               grid(mt, [30 * mm] + [21 * mm] * 6 + [24 * mm], num_cols=tuple(range(1, 8)), total=True),
+                               Paragraph(tx("Equity within each goal: 50% Nifty 50 (India) · 40% S&P 500 (US) · 10% "
+                                            "Emerging Markets. Hybrid → multi-asset / balanced advantage; Debt → "
+                                            "arbitrage / short-duration; Gold → gold fund or ETF. These are "
+                                            "indicative categories; final schemes are decided with your advisor."),
+                                         NOTE)]))
+    else:
+        S.append(section("5. Your goals", Paragraph("No goals entered yet.", B)))
 
-    _, _, surp = surplus()
-    S.append(Spacer(1, 6))
-    fit = "within" if plan["total"] <= surp else "above"
-    S.append(Paragraph(f"<b>Total monthly SIP:</b> {inr(plan['total'])} — this is {fit} your monthly "
-                       f"investable surplus of {inr(surp)}.", B))
-    S.append(Spacer(1, 6))
-    S.append(Paragraph("Assumptions: Equity 12%, Hybrid 9%, Debt 7%, Gold 8% a year; inflation 6% (10% for "
-                       "education); retirement at 60, planned to 85. These are the firm's indicative assumptions, "
-                       "not guarantees. Scheme categories are illustrative, not specific recommendations; final "
-                       "schemes are decided with your advisor. This is a planning illustration, not investment "
-                       "advice. Mutual fund investments are subject to market risks; read all scheme documents "
-                       "carefully.", TC))
-    S.append(Spacer(1, 3))
-    S.append(Paragraph("Data privacy (DPDP Act, 2023): your details are collected with consent, used only to "
-                       "prepare this plan and to contact you about it, and are not shared with third parties beyond "
-                       "what the engagement requires. Write to " + EMAIL + " to access, correct or erase your data.", TC))
+    # ---- 7. Nominee (if given) ----------------------------------------------
+    nom = [("Nominee name", c.get("nominee_name")), ("Relationship", c.get("nominee_rel")),
+           ("Nominee PAN", _mask_pan(c.get("nominee_pan")) if c.get("nominee_pan") else ""),
+           ("Mother's name", c.get("mother_name")), ("Birthplace", c.get("birthplace"))]
+    if any((v or "").strip() for _, v in nom if v != "—"):
+        S.append(section("7. Nominee & KYC details", kv(nom)))
+        nxt = "8. Next steps"
+    else:
+        nxt = "7. Next steps"
+
+    # ---- Next steps ----------------------------------------------------------
+    steps = ["Review this plan with us — any changes to goals, amounts or timelines.",
+             "Confirm the SIP amounts, schemes and start dates.",
+             "Complete KYC and upload your documents in the portal (step 8).",
+             "We register your SIPs on BSE StAR MF and set up auto-debit (NACH mandate).",
+             "Quarterly reviews to keep the plan on track; we rebalance as goals come closer."]
+    S.append(section(nxt, *[Paragraph(tx(f"{i}.  {s}"), B) for i, s in enumerate(steps, 1)]))
+
+    # ---- Assumptions & disclosures -------------------------------------------
+    S.append(section("Assumptions & important information",
+                     Paragraph(tx(f"Expected returns a year: Equity {RETURNS['Equity'] * 100:.0f}%, Hybrid "
+                                  f"{RETURNS['Hybrid'] * 100:.0f}%, Debt {RETURNS['Debt'] * 100:.0f}%, Gold "
+                                  f"{RETURNS['Gold'] * 100:.0f}%. Inflation: education 10%, car 5%, other goals 6%. "
+                                  f"Retirement at {RET_AGE}, planned to age {LIFE_EXP}, {POST_RET_RETURN * 100:.0f}% "
+                                  "returns after retirement. These are the firm's indicative assumptions, not "
+                                  "guarantees; actual returns will vary."), NOTE),
+                     Paragraph(tx(f"This plan is a planning illustration prepared by {FIRM}, an AMFI-registered "
+                                  f"Mutual Fund Distributor ({ARN}). It is not investment advice. Mutual fund "
+                                  "investments are subject to market risks; read all scheme-related documents "
+                                  "carefully."), NOTE),
+                     Paragraph(tx("Data privacy (DPDP Act, 2023): your details are collected with your consent, "
+                                  "used only to prepare this plan and serve you, and not shared beyond what the "
+                                  f"engagement requires. Write to {EMAIL} to access, correct or erase your data."),
+                               NOTE)))
+
+    def _footer(cv, doc):
+        cv.saveState()
+        cv.setStrokeColor(GRID); cv.setLineWidth(0.4)
+        cv.line(15 * mm, 11 * mm, 195 * mm, 11 * mm)
+        cv.setFont(base, 7.5); cv.setFillColor(MUT)
+        cv.drawString(15 * mm, 7 * mm, f"{FIRM} · {ARN} · Planning illustration, not investment advice")
+        cv.drawRightString(195 * mm, 7 * mm, f"{name} · Page {doc.page}")
+        cv.restoreState()
+
     buf = io.BytesIO()
-    SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=13 * mm,
-                      bottomMargin=13 * mm, title="Financial Plan").build(S)
+    SimpleDocTemplate(buf, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=14 * mm,
+                      bottomMargin=17 * mm, title=f"Financial Plan — {name}", author=FIRM
+                      ).build(S, onFirstPage=_footer, onLaterPages=_footer)
     return buf.getvalue()
 
 
@@ -829,11 +1053,14 @@ with st.sidebar:
 
 
 def nav(n_total, next_disabled=False, next_label="Next  →", back_to=None):
-    c = st.columns([1, 1, 5])
+    # Back sits on the left edge, Next on the right edge, whatever the step.
+    st.write("")
+    c = st.columns([1.2, 5, 1.2])
     cur = ss["stage"]
-    if cur > 1 and c[0].button("←  Back", key=f"b{cur}"):
+    if cur > 1 and c[0].button("←  Back", key=f"b{cur}", width="stretch"):
         ss["stage"] = (back_to or cur - 1); st.rerun()
-    if cur < n_total and c[1].button(next_label, key=f"n{cur}", type="primary", disabled=next_disabled):
+    if cur < n_total and c[2].button(next_label, key=f"n{cur}", type="primary", disabled=next_disabled,
+                                     width="stretch"):
         ss["stage"] = cur + 1; st.rerun()
 
 
@@ -912,15 +1139,15 @@ elif stage == 2:
         c["existing_inv"] = st.text_input("Existing investments (just names, e.g. 'MF SIPs, PPF, shares')",
                                           value=c["existing_inv"])
         c["insurances"] = st.text_input("Insurances you hold (e.g. 'term 1Cr, health 10L')", value=c["insurances"])
-    st.markdown("**③ Risk questions** — answer honestly; there are no right answers.")
-    for code, sec, q, opts in RISK_Q:
-        if code == "Q1":
-            st.markdown(f"**Q1. {q}**  → *{q1_from_age(age_from_dob(c['dob']))}* (from your date of birth)")
-            continue
-        labels = [l for l, _ in opts]
-        cur = ss["answers"].get(code, labels[0])
-        ss["answers"][code] = st.radio(f"{code[1:]}. {q}", labels,
-                                       index=labels.index(cur) if cur in labels else 0, key=f"rq{code}")
+    with st.expander("③ Risk questions — answer honestly; there are no right answers", expanded=True):
+        for code, sec, q, opts in RISK_Q:
+            if code == "Q1":
+                st.markdown(f"**1. {q}**  \n{q1_from_age(age_from_dob(c['dob']))} *(from your date of birth)*")
+                continue
+            labels = [l for l, _ in opts]
+            cur = ss["answers"].get(code, labels[0])
+            ss["answers"][code] = st.radio(f"{code[1:]}. {q}", labels,
+                                           index=labels.index(cur) if cur in labels else 0, key=f"rq{code}")
     rr = risk_result()
     st.markdown(f'<div class="card"><b>Indicative risk profile: {rr["category"]}</b><br>'
                 f'<span class="muted">Capacity to take risk: {rr["cap_cat"]} ({rr["cap"]}/50) · '
@@ -991,7 +1218,7 @@ elif stage == 5:
                                        "Years": st.column_config.NumberColumn("Years", min_value=1, max_value=40, step=1),
                                        "Already saved (₹)": st.column_config.NumberColumn("Already saved (₹)", min_value=0, step=50000, format="%d")})
     ss["goals_rows"] = ed.to_dict("records")
-    c1, c2 = st.columns([1, 2])
+    c1, c2 = st.columns([1, 2], vertical_alignment="bottom")
     ss["ret_on"] = c1.checkbox("Add retirement goal", value=ss["ret_on"])
     if ss["ret_on"]:
         ss["ret_exp"] = c2.number_input("Monthly expense today for retirement (₹)", 0, step=5000, value=int(ss["ret_exp"]),
